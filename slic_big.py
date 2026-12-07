@@ -2,7 +2,6 @@
 
 import argparse
 from dataclasses import dataclass
-import heapq
 from itertools import combinations
 import json
 from pathlib import Path
@@ -105,41 +104,28 @@ def merge_superpixels(segments, features):
         # При одинаковых ненулевых весах граф не выделяет более похожих соседей.
         threshold = 0.0
     else:
-        otsu = threshold_otsu(weights)
+        bins = 256
         # Otsu возвращает центр бина. Граница бина включает его реальные веса.
-        threshold = float(otsu + np.ptp(weights) / 512)
+        threshold = float(threshold_otsu(weights, nbins=bins) + np.ptp(weights) / (2 * bins))
 
-    neighbors = {label: set() for label in range(1, len(features))}
-    members = {label: [label] for label in neighbors}
-    queue = []
-    for (left, right), weight in zip(edges, weights):
-        neighbors[left].add(right)
-        neighbors[right].add(left)
-        queue.append((weight, int(left), int(right)))
-    heapq.heapify(queue)
-
-    next_label = len(features)
-    while queue and queue[0][0] <= threshold + 1e-9:
-        _, left, right = heapq.heappop(queue)
-        if left not in members or right not in members:
+    limit = threshold + 1e-9
+    group_of = np.arange(len(features), dtype=np.int32)
+    members = {label: [label] for label in range(1, len(features))}
+    for index in np.argsort(weights, kind="stable"):
+        if weights[index] > limit:
+            break
+        left, right = group_of[edges[index]]
+        if left == right:
             continue
+        if color_distances[np.ix_(members[left], members[right])].max() <= limit:
+            # Меньшая метка остаётся представителем группы.
+            keep, remove = sorted((left, right))
+            moved = members.pop(remove)
+            members[keep].extend(moved)
+            group_of[moved] = keep
 
-        adjacent = (neighbors.pop(left) | neighbors.pop(right)) - {left, right}
-        # Новый ID делает старые записи очереди недействительными.
-        merged = next_label
-        next_label += 1
-        members[merged] = members.pop(left) + members.pop(right)
-        neighbors[merged] = adjacent
-        for other in adjacent:
-            neighbors[other].difference_update((left, right))
-            neighbors[other].add(merged)
-            distance = color_distances[np.ix_(members[other], members[merged])].max()
-            heapq.heappush(queue, (distance, other, merged))
-
-    mapping = np.zeros(len(features), dtype=np.int32)
-    for group_id, pixels in enumerate(sorted(members.values(), key=min), start=1):
-        mapping[pixels] = group_id
-    return mapping, threshold
+    _, mapping = np.unique(group_of, return_inverse=True)
+    return mapping.astype(np.int32), threshold
 
 
 def bsat_mask(rgb, background_fraction):
@@ -153,7 +139,7 @@ def bsat_mask(rgb, background_fraction):
     short_side = min(feature.shape)
     size = min(max(3, round(background_fraction * short_side) | 1),
                (short_side - 1) // 2 * 2 + 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2*size, size))
     residual = feature - cv2.morphologyEx(feature, cv2.MORPH_OPEN, kernel)
     threshold = float(threshold_otsu(residual))
     return residual > threshold, threshold
@@ -230,7 +216,7 @@ def analyze_image(
     cloud_objects = 2 * cloud_votes > areas
     _, cloud_map = cv2.connectedComponents(cloud_objects[object_map].astype(np.uint8),
                                           connectivity=4)
-    keep = np.bincount(cloud_map.ravel(), minlength=int(cloud_map.max()) + 1) >= min_cloud_area
+    keep = np.bincount(cloud_map.ravel()) >= min_cloud_area
     keep[0] = False
     cloud_ids = np.where(keep, np.cumsum(keep, dtype=np.int32), 0)
     cloud_map = cloud_ids[cloud_map]
