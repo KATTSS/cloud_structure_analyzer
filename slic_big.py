@@ -170,20 +170,56 @@ def extract_regions(label_map):
     return regions
 
 
-def measure_cloud_distances(clouds):
-    """Сравнивает граничные пиксели каждой неупорядоченной пары облаков."""
-    trees = {label: cKDTree(region.boundary_xy) for label, region in clouds.items()}
+
+def measure_cloud_distances(clouds, image_shape=None):
+    """Вычисляет симметричные расстояния между границами облаков."""
+
+    trees = {
+        label: cKDTree(region.boundary_xy)
+        for label, region in clouds.items()
+    }
+
     pairs = []
+
     for first, second in combinations(clouds, 2):
-        forward = trees[second].query(clouds[first].boundary_xy)[0]
-        backward = trees[first].query(clouds[second].boundary_xy)[0]
-        pairs.append({
+
+        forward = trees[second].query(
+            clouds[first].boundary_xy
+        )[0]
+
+        backward = trees[first].query(
+            clouds[second].boundary_xy
+        )[0]
+
+        mean_distance = (
+            forward.mean() + backward.mean()
+        ) / 2
+
+        min_distance = min(
+            forward.min(),
+            backward.min()
+        )
+        pair = {
             "cloud_ids": [first, second],
-            "mean_px": float((forward.mean() + backward.mean()) / 2),
-            "min_px": float(forward.min()),
-        })
-    mean = float(np.mean([pair["mean_px"] for pair in pairs])) if pairs else None
+            "mean_px": float(mean_distance),
+            "min_px": float(min_distance),
+            "boundary_points": [
+                len(clouds[first].boundary_xy),
+                len(clouds[second].boundary_xy)
+            ]
+        }
+        if image_shape is not None:
+            height, width = image_shape[:2]
+            pair["mean_normalized"] = float(mean_distance / np.hypot(width, height))
+        pairs.append(pair)
+
+    mean = (
+        float(np.mean([p["mean_px"] for p in pairs]))
+        if pairs else None
+    )
+
     return pairs, mean
+
 
 
 def analyze_image(
@@ -221,19 +257,21 @@ def analyze_image(
     cloud_ids = np.where(keep, np.cumsum(keep, dtype=np.int32), 0)
     cloud_map = cloud_ids[cloud_map]
     clouds = extract_regions(cloud_map)
-    distances, mean = measure_cloud_distances(clouds)
+    distances, mean = measure_cloud_distances(clouds, rgb.shape)
     return Analysis(segments, object_map, cloud_map, objects, clouds, color_threshold,
                     cloud_threshold, distances, mean)
 
 
 def write_results(output_dir, rgb, result):
     output_dir.mkdir(parents=True, exist_ok=True)
+    cloud_cover = calculate_cloud_cover(result.cloud_map)
     report = {
         "image_shape": list(rgb.shape[:2]),
         "color_threshold_delta_e76": result.color_threshold,
         "cloud_threshold": result.cloud_threshold,
         "cloud_distances": result.cloud_distances,
         "mean_cloud_distance_px": result.mean_cloud_distance_px,
+        "cloud_cover": cloud_cover,
     }
     for name, regions, color in (
         ("objects", result.objects, (0, 220, 255)),
@@ -254,6 +292,37 @@ def write_results(output_dir, rgb, result):
     (output_dir / "analysis.json").write_text(
         json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8",
     )
+
+
+def calculate_cloud_cover(cloud_map):
+    """
+    Рассчитывает процент облачности и балльность
+    по шкале от 0 до 8 октантов.
+    Нулевые метки cloud_map — небо,
+    ненулевые — облака.
+    """
+    total_pixels = cloud_map.size
+    cloud_pixels = np.count_nonzero(cloud_map)
+
+    fraction = cloud_pixels / total_pixels
+    percent = fraction * 100
+
+    oktas = int(np.floor(fraction * 8 + 0.5))
+
+    if cloud_pixels > 0 and oktas == 0:
+        oktas = 1
+
+    if cloud_pixels < total_pixels and oktas == 8:
+        oktas = 7
+
+    return {
+        "cloud_pixels": int(cloud_pixels),
+        "total_pixels": int(total_pixels),
+        "cloud_fraction": float(fraction),
+        "cloud_percent": float(percent),
+        "cloud_oktas": oktas
+    }
+
 
 
 def main():
